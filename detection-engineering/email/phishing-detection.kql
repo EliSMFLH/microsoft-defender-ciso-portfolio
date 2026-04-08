@@ -1,0 +1,136 @@
+// =============================================================================
+// Detection: Advanced Phishing Indicators
+// MITRE ATT&CK: T1566.001 (Spearphishing Attachment), T1566.002 (Spearphishing Link)
+// Data Source: Microsoft Defender for Office 365
+// Table: EmailEvents, EmailAttachmentInfo, EmailUrlInfo, UrlClickEvents
+// Severity: Medium-High
+// =============================================================================
+
+// --- Query 1: Phishing Emails That Bypassed Filtering ---
+// Identifies delivered emails later identified as phishing by ZAP or manual report
+EmailEvents
+| where Timestamp > ago(24h)
+| where DeliveryAction == "Delivered"
+| where ThreatTypes has "Phish" or DetectionMethods has "Phish"
+| project
+    Timestamp,
+    Subject,
+    SenderFromAddress,
+    SenderMailFromAddress,
+    RecipientEmailAddress,
+    DeliveryAction,
+    ThreatTypes,
+    DetectionMethods,
+    AuthenticationDetails
+| sort by Timestamp desc
+
+// --- Query 2: Suspicious Sender Impersonation (Lookalike Domains) ---
+// Detects emails from domains similar to internal or partner domains
+let trusted_domains = dynamic(["contoso.com", "fabrikam.com"]);  // TUNING: Add your domains
+EmailEvents
+| where Timestamp > ago(24h)
+| where DeliveryAction == "Delivered"
+| extend SenderDomain = tolower(tostring(split(SenderFromAddress, "@")[1]))
+| where SenderDomain !in (trusted_domains)
+| where SenderDomain matches regex @"(c0ntoso|contoss|cont0so|fabr1kam|fabrlkam)"
+    or SenderDomain has_any ("contoso", "fabrikam")  // Lookalike domain detection
+// TUNING: Replace regex patterns with your actual domain typosquats
+| project
+    Timestamp,
+    SenderFromAddress,
+    SenderDomain,
+    RecipientEmailAddress,
+    Subject,
+    ThreatTypes,
+    DetectionMethods
+| sort by Timestamp desc
+
+// --- Query 3: Credential Harvesting URLs in Emails ---
+EmailUrlInfo
+| where Timestamp > ago(24h)
+| where UrlDomain has_any (
+    "login", "signin", "verify", "secure", "account",
+    "update", "confirm", "authenticate", "password"
+    )
+| where UrlDomain !endswith "microsoft.com"
+    and UrlDomain !endswith "microsoftonline.com"
+    and UrlDomain !endswith "office.com"
+    and UrlDomain !endswith "windows.net"
+| join kind=inner (
+    EmailEvents
+    | where Timestamp > ago(24h)
+    | where DeliveryAction == "Delivered"
+    ) on NetworkMessageId
+| project
+    Timestamp,
+    SenderFromAddress,
+    RecipientEmailAddress,
+    Subject,
+    Url,
+    UrlDomain,
+    UrlLocation
+| sort by Timestamp desc
+
+// --- Query 4: Users Who Clicked Phishing URLs ---
+// Post-delivery: identify users who clicked through to potentially malicious URLs
+UrlClickEvents
+| where Timestamp > ago(24h)
+| where ActionType == "ClickAllowed"
+| where ThreatTypes has "Phish"
+| project
+    Timestamp,
+    AccountUpn,
+    Url,
+    UrlChain,
+    IPAddress,
+    IsClickedThrough,
+    ThreatTypes
+| sort by Timestamp desc
+
+// --- Query 5: QR Code Phishing (Quishing) ---
+// Detects emails with image attachments and no URLs (QR code delivery)
+EmailAttachmentInfo
+| where Timestamp > ago(24h)
+| where FileType in ("png", "jpg", "jpeg", "gif", "bmp", "svg")
+| join kind=inner (
+    EmailEvents
+    | where Timestamp > ago(24h)
+    | where DeliveryAction == "Delivered"
+    ) on NetworkMessageId
+| join kind=leftanti (
+    EmailUrlInfo
+    | where Timestamp > ago(24h)
+    ) on NetworkMessageId  // Emails with images but NO URLs (QR code indicator)
+| where Subject has_any ("scan", "QR", "authenticate", "verify", "MFA", "security", "action required")
+| project
+    Timestamp,
+    SenderFromAddress,
+    RecipientEmailAddress,
+    Subject,
+    FileName,
+    FileType,
+    SHA256
+| sort by Timestamp desc
+
+// =============================================================================
+// Entity Mapping (for Sentinel analytics rule):
+//   - Account: RecipientEmailAddress / AccountUpn
+//   - URL: Url / UrlDomain
+//   - FileHash: SHA256
+//
+// Recommended Frequency: Every 30 minutes (Queries 1, 4), Every 1 hour (others)
+// Recommended Lookback: 1 hour
+//
+// Response Actions:
+//   1. Soft-delete/quarantine the email from all recipient mailboxes
+//   2. Block sender domain at transport rule level if malicious
+//   3. For clicked URLs: force password reset for affected users
+//   4. Check if credentials were entered on the phishing page
+//   5. Add URL/domain to Tenant Allow/Block List
+//   6. Submit to Microsoft for analysis if novel
+//
+// TUNING:
+//   - Update trusted_domains list with all organizational domains
+//   - Add partner/vendor domains to reduce impersonation false positives
+//   - Customize QR phishing subject keyword list for your environment
+// =============================================================================

@@ -1,0 +1,103 @@
+// =============================================================================
+// Detection: Brute Force and Password Spray Attacks
+// MITRE ATT&CK: T1110.001 (Brute Force), T1110.003 (Password Spraying)
+// Data Source: Entra ID Sign-in Logs, Defender for Identity
+// Table: IdentityLogonEvents, SigninLogs (Sentinel), AADSignInEventsBeta (XDR)
+// Severity: Medium-High
+// =============================================================================
+
+// --- Query 1: Password Spray Detection (Many Users, Few Attempts Each) ---
+// Password spray: attacker tries 1-2 passwords against many accounts
+AADSignInEventsBeta
+| where Timestamp > ago(1h)
+| where ErrorCode in (50126, 50053, 50055, 50056)  // Invalid password, locked out
+| summarize
+    TargetAccountCount = dcount(AccountUpn),
+    TargetAccounts = make_set(AccountUpn, 25),
+    FailureCount = count(),
+    DistinctPasswords = dcount(ErrorCode)
+    by IPAddress, bin(Timestamp, 15m)
+| where TargetAccountCount > 10 and FailureCount > 20
+| extend AttackType = "PasswordSpray"
+| sort by TargetAccountCount desc
+
+// --- Query 2: Brute Force Against Single Account ---
+AADSignInEventsBeta
+| where Timestamp > ago(1h)
+| where ErrorCode in (50126, 50053)  // Invalid password, locked out
+| summarize
+    FailureCount = count(),
+    SourceIPs = make_set(IPAddress, 10),
+    SourceIPCount = dcount(IPAddress)
+    by AccountUpn, bin(Timestamp, 15m)
+| where FailureCount > 15
+| extend AttackType = iff(SourceIPCount > 3, "DistributedBruteForce", "BruteForce")
+| sort by FailureCount desc
+
+// --- Query 3: Successful Login After Spray/Brute Force ---
+// High-priority: a success following many failures indicates compromise
+let failed_accounts = AADSignInEventsBeta
+    | where Timestamp > ago(2h)
+    | where ErrorCode in (50126, 50053)
+    | summarize FailCount = count() by AccountUpn, IPAddress
+    | where FailCount > 5;
+AADSignInEventsBeta
+| where Timestamp > ago(2h)
+| where ErrorCode == 0  // Successful login
+| join kind=inner failed_accounts on AccountUpn, IPAddress
+| project
+    Timestamp,
+    AccountUpn,
+    IPAddress,
+    Application,
+    DeviceDetail = tostring(DeviceDetail),
+    Location = strcat(City, ", ", State, ", ", Country),
+    PriorFailures = FailCount
+| sort by Timestamp desc
+
+// --- Query 4: On-Premises Brute Force via Defender for Identity ---
+IdentityLogonEvents
+| where Timestamp > ago(1h)
+| where ActionType == "LogonFailed"
+| where Protocol in ("Kerberos", "Ntlm")
+| summarize
+    FailureCount = count(),
+    TargetAccounts = make_set(AccountName, 20),
+    TargetAccountCount = dcount(AccountName)
+    by DeviceName, IPAddress, bin(Timestamp, 15m)
+| where FailureCount > 20
+| extend AttackType = iff(TargetAccountCount > 5, "OnPremPasswordSpray", "OnPremBruteForce")
+| sort by FailureCount desc
+
+// --- Query 5: MFA Fatigue / Push Bombing ---
+// Detects repeated MFA prompts that may indicate push bombing
+AADSignInEventsBeta
+| where Timestamp > ago(1h)
+| where ErrorCode == 500121  // MFA challenge failed / denied
+| summarize
+    MFADenialCount = count(),
+    Applications = make_set(Application, 5)
+    by AccountUpn, IPAddress, bin(Timestamp, 30m)
+| where MFADenialCount > 5
+| extend AttackType = "MFAFatigue"
+| sort by MFADenialCount desc
+
+// =============================================================================
+// Entity Mapping (for Sentinel analytics rule):
+//   - Account: AccountUpn / AccountName
+//   - IP: IPAddress
+//   - Host: DeviceName (for on-prem queries)
+//
+// Recommended Frequency: Every 15 minutes
+// Recommended Lookback: 1 hour
+//
+// Response Actions:
+//   Query 1/2/4: Monitor, enrich with geo-IP, block IP if persistent
+//   Query 3: CRITICAL - Immediately disable account, investigate session
+//   Query 5: Contact user to verify, consider temporary account disable
+//
+// TUNING:
+//   - Exclude known penetration testing IPs (time-boxed)
+//   - Adjust thresholds based on org size (larger org = higher baseline)
+//   - Exclude service accounts with expected retry patterns
+// =============================================================================

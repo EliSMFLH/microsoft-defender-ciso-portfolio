@@ -1,0 +1,111 @@
+// =============================================================================
+// Detection: Impossible Travel Activity
+// MITRE ATT&CK: T1078 - Valid Accounts
+// Data Source: Entra ID Sign-in Logs
+// Table: AADSignInEventsBeta (XDR), SigninLogs (Sentinel)
+// Severity: Medium
+// =============================================================================
+
+// Description:
+// Detects when the same user account authenticates from two geographically
+// distant locations within a time window that makes physical travel impossible.
+// This indicates credential compromise or token theft.
+
+// --- Query 1: Impossible Travel Detection ---
+let TimeWindow = 1h;
+let MinDistanceKm = 500;  // Minimum distance to consider impossible
+AADSignInEventsBeta
+| where Timestamp > ago(24h)
+| where ErrorCode == 0  // Successful sign-ins only
+| where isnotempty(City) and isnotempty(Country)
+| project Timestamp, AccountUpn, IPAddress, City, State, Country, Application, Latitude, Longitude
+| sort by AccountUpn asc, Timestamp asc
+| extend
+    PrevTimestamp = prev(Timestamp, 1),
+    PrevCity = prev(City, 1),
+    PrevCountry = prev(Country, 1),
+    PrevIP = prev(IPAddress, 1),
+    PrevLat = prev(Latitude, 1),
+    PrevLong = prev(Longitude, 1),
+    PrevAccount = prev(AccountUpn, 1)
+| where AccountUpn == PrevAccount  // Same user
+| where IPAddress != PrevIP  // Different IP
+| extend TimeDiffMinutes = datetime_diff('minute', Timestamp, PrevTimestamp)
+| where TimeDiffMinutes > 0 and TimeDiffMinutes < 60  // Within 1 hour
+| where Country != PrevCountry or City != PrevCity  // Different location
+| project
+    Timestamp,
+    AccountUpn,
+    CurrentLocation = strcat(City, ", ", Country),
+    CurrentIP = IPAddress,
+    PreviousLocation = strcat(PrevCity, ", ", PrevCountry),
+    PreviousIP = PrevIP,
+    TimeDiffMinutes,
+    Application
+| sort by Timestamp desc
+
+// --- Query 2: Cross-Country Authentication in Short Window ---
+// Simplified version focusing on country-level changes
+AADSignInEventsBeta
+| where Timestamp > ago(24h)
+| where ErrorCode == 0
+| where isnotempty(Country)
+| summarize
+    Countries = make_set(Country),
+    CountryCount = dcount(Country),
+    IPs = make_set(IPAddress, 10),
+    Applications = make_set(Application, 5),
+    FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp)
+    by AccountUpn, bin(Timestamp, 2h)
+| where CountryCount > 1
+| extend TimeSpanMinutes = datetime_diff('minute', LastSeen, FirstSeen)
+| project
+    AccountUpn,
+    Countries,
+    CountryCount,
+    TimeSpanMinutes,
+    IPs,
+    Applications,
+    FirstSeen,
+    LastSeen
+| sort by CountryCount desc
+
+// --- Query 3: VPN/Proxy Evasion Check ---
+// Filters out known VPN and corporate proxy IPs to reduce false positives
+// TUNING: Add your organization's VPN egress IPs to the exclusion list
+let corporate_ips = dynamic(["203.0.113.0/24", "198.51.100.0/24"]);  // Replace with actual IPs
+AADSignInEventsBeta
+| where Timestamp > ago(24h)
+| where ErrorCode == 0
+| where isnotempty(Country)
+| where not(ipv4_is_in_any_range(IPAddress, corporate_ips))
+| summarize
+    Countries = make_set(Country),
+    CountryCount = dcount(Country),
+    IPs = make_set(IPAddress, 10)
+    by AccountUpn, bin(Timestamp, 2h)
+| where CountryCount > 1
+| sort by CountryCount desc
+
+// =============================================================================
+// Entity Mapping (for Sentinel analytics rule):
+//   - Account: AccountUpn
+//   - IP: IPAddress / CurrentIP / PreviousIP
+//
+// Recommended Frequency: Every 1 hour
+// Recommended Lookback: 2 hours
+//
+// Response Actions:
+//   1. Verify with user whether they are traveling or using VPN
+//   2. Check if either IP is a known VPN/proxy service
+//   3. If unverified, force MFA re-authentication
+//   4. If confirmed suspicious, revoke refresh tokens and reset password
+//   5. Review account activity for data access during the suspicious session
+//
+// TUNING:
+//   - Add corporate VPN egress IPs to exclusion list
+//   - Add known employee travel patterns (e.g., frequent travelers)
+//   - Consider increasing TimeWindow for organizations with global workforce
+//   - Exclude mobile device sign-ins (carrier IP can change frequently)
+// =============================================================================

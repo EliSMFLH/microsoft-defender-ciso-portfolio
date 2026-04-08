@@ -1,0 +1,138 @@
+// =============================================================================
+// Detection: Privilege Escalation in Entra ID and Active Directory
+// MITRE ATT&CK: T1078.004 (Cloud Accounts), T1098 (Account Manipulation)
+// Data Source: Entra ID Audit Logs, Defender for Identity
+// Table: CloudAppEvents, IdentityDirectoryEvents, AuditLogs (Sentinel)
+// Severity: High
+// =============================================================================
+
+// --- Query 1: Privileged Role Assignment (Entra ID) ---
+// Detects when users are assigned high-privilege directory roles
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType == "Add member to role."
+| extend RoleName = tostring(RawEventData.Target[2].ID)
+| where RoleName in (
+    "Global Administrator",
+    "Security Administrator",
+    "Privileged Role Administrator",
+    "Exchange Administrator",
+    "SharePoint Administrator",
+    "Application Administrator",
+    "Cloud Application Administrator",
+    "Privileged Authentication Administrator",
+    "User Administrator"
+    )
+| extend
+    TargetUser = tostring(RawEventData.Target[0].ID),
+    AssignedBy = AccountDisplayName,
+    AssignedByUPN = AccountObjectId
+| project
+    Timestamp,
+    RoleName,
+    TargetUser,
+    AssignedBy,
+    AssignedByUPN,
+    IPAddress
+| sort by Timestamp desc
+
+// --- Query 2: Role Assignment Outside of PIM ---
+// Permanent role assignments bypass JIT controls and are higher risk
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType == "Add member to role."
+| where RawEventData !has "PIM"  // Not through Privileged Identity Management
+| extend
+    RoleName = tostring(RawEventData.Target[2].ID),
+    TargetUser = tostring(RawEventData.Target[0].ID)
+| project
+    Timestamp,
+    RoleName,
+    TargetUser,
+    AssignedBy = AccountDisplayName,
+    IPAddress
+| sort by Timestamp desc
+
+// --- Query 3: Service Principal Credential Addition ---
+// Adding credentials to service principals can be used for persistent access
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType in (
+    "Add service principal credentials.",
+    "Update application - Certificates and secrets management"
+    )
+| extend
+    TargetApp = tostring(RawEventData.Target[0].ID),
+    ModifiedBy = AccountDisplayName
+| project
+    Timestamp,
+    ActionType,
+    TargetApp,
+    ModifiedBy,
+    IPAddress
+| sort by Timestamp desc
+
+// --- Query 4: Conditional Access Policy Modification ---
+// Changes to CA policies can weaken security posture
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType in (
+    "Update conditional access policy.",
+    "Delete conditional access policy.",
+    "Add conditional access policy."
+    )
+| extend
+    PolicyName = tostring(RawEventData.Target[0].ID),
+    ModifiedBy = AccountDisplayName
+| project
+    Timestamp,
+    ActionType,
+    PolicyName,
+    ModifiedBy,
+    IPAddress
+| sort by Timestamp desc
+
+// --- Query 5: On-Premises Privilege Escalation (AD Group Changes) ---
+IdentityDirectoryEvents
+| where Timestamp > ago(24h)
+| where ActionType == "Group Membership changed"
+| extend
+    GroupName = tostring(AdditionalFields.["TO.GROUP"]),
+    TargetAccount = tostring(AdditionalFields.["TARGET_OBJECT.USER"])
+| where GroupName in (
+    "Domain Admins",
+    "Enterprise Admins",
+    "Schema Admins",
+    "Administrators",
+    "Account Operators",
+    "Backup Operators",
+    "Server Operators"
+    )
+| project
+    Timestamp,
+    GroupName,
+    TargetAccount,
+    ModifiedBy = AccountName,
+    DeviceName = DestinationDeviceName
+| sort by Timestamp desc
+
+// =============================================================================
+// Entity Mapping (for Sentinel analytics rule):
+//   - Account: TargetUser / TargetAccount
+//   - IP: IPAddress
+//   - Host: DeviceName
+//
+// Recommended Frequency: Every 1 hour
+// Recommended Lookback: 24 hours
+//
+// Response Actions:
+//   Query 1/2: Verify with the assigning admin. If unauthorized, remove role immediately.
+//   Query 3: Verify credential addition is authorized. Rotate if suspicious.
+//   Query 4: Review CA policy change impact. Revert if security weakening detected.
+//   Query 5: Verify with AD admin. If unauthorized, remove from group and investigate.
+//
+// TUNING:
+//   - Exclude automated PIM role activations (Query 1)
+//   - Exclude known automation service principals (Query 3)
+//   - Alert on ANY permanent Global Admin assignment (should always be PIM)
+// =============================================================================

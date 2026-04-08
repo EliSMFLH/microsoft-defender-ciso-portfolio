@@ -1,0 +1,310 @@
+{
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "metadata": {
+        "title": "Phishing Email Triage and Response",
+        "description": "End-to-end phishing response playbook. Extracts indicators from reported phishing emails, checks reputation, quarantines matching messages across all mailboxes, resets credentials if links were clicked, and notifies the SOC.",
+        "prerequisites": [
+            "Managed identity with Mail.ReadWrite and ThreatIndicators.ReadWrite.OwnedBy permissions",
+            "MDE API access for URL/domain blocking",
+            "Teams webhook for SOC notifications"
+        ],
+        "triggerType": "Microsoft Sentinel Incident",
+        "version": "1.0.0",
+        "author": "Security Operations"
+    },
+    "parameters": {
+        "TeamsWebhookUrl": {
+            "type": "SecureString"
+        }
+    },
+    "triggers": {
+        "When_Sentinel_incident_created": {
+            "type": "ApiConnectionWebhook",
+            "inputs": {
+                "body": {
+                    "callback_url": "@{listCallbackUrl()}"
+                },
+                "host": {
+                    "connection": {
+                        "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                    }
+                },
+                "path": "/incident-creation"
+            },
+            "conditions": [
+                {
+                    "expression": "@contains(triggerBody()?['object']?['properties']?['title'], 'phish')"
+                }
+            ]
+        }
+    },
+    "actions": {
+        "Step_1_Extract_Entities": {
+            "type": "ApiConnection",
+            "runAfter": {},
+            "inputs": {
+                "host": {
+                    "connection": {
+                        "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                    }
+                },
+                "method": "post",
+                "path": "/entities/get",
+                "body": {
+                    "incidentArmId": "@triggerBody()?['object']?['id']"
+                }
+            }
+        },
+        "Step_2_Parse_IOCs": {
+            "type": "ParseJson",
+            "runAfter": {
+                "Step_1_Extract_Entities": ["Succeeded"]
+            },
+            "inputs": {
+                "content": "@body('Step_1_Extract_Entities')",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "URLs": { "type": "array" },
+                        "IPs": { "type": "array" },
+                        "FileHashes": { "type": "array" },
+                        "Mailboxes": { "type": "array" },
+                        "Accounts": { "type": "array" }
+                    }
+                }
+            }
+        },
+        "Step_3_Check_URL_Reputation": {
+            "type": "Foreach",
+            "runAfter": {
+                "Step_2_Parse_IOCs": ["Succeeded"]
+            },
+            "foreach": "@body('Step_2_Parse_IOCs')?['URLs']",
+            "actions": {
+                "Query_TI_for_URL": {
+                    "type": "Http",
+                    "inputs": {
+                        "method": "GET",
+                        "uri": "https://graph.microsoft.com/v1.0/security/threatIntelligence/hosts/@{encodeURIComponent(items('Step_3_Check_URL_Reputation'))}",
+                        "authentication": {
+                            "type": "ManagedServiceIdentity",
+                            "audience": "https://graph.microsoft.com"
+                        }
+                    }
+                },
+                "Add_URL_to_Block_List": {
+                    "type": "Http",
+                    "runAfter": {
+                        "Query_TI_for_URL": ["Succeeded"]
+                    },
+                    "inputs": {
+                        "method": "POST",
+                        "uri": "https://api.securitycenter.microsoft.com/api/indicators",
+                        "headers": {
+                            "Content-Type": "application/json"
+                        },
+                        "body": {
+                            "indicatorValue": "@{items('Step_3_Check_URL_Reputation')}",
+                            "indicatorType": "Url",
+                            "action": "AlertAndBlock",
+                            "title": "Phishing URL - SOAR Playbook",
+                            "description": "Blocked by phishing response playbook - Incident @{triggerBody()?['object']?['properties']?['incidentNumber']}",
+                            "severity": "High",
+                            "expirationTime": "@{addDays(utcNow(), 30)}"
+                        },
+                        "authentication": {
+                            "type": "ManagedServiceIdentity",
+                            "audience": "https://api.securitycenter.microsoft.com"
+                        }
+                    }
+                }
+            }
+        },
+        "Step_4_Search_and_Purge_Mailboxes": {
+            "type": "Http",
+            "runAfter": {
+                "Step_3_Check_URL_Reputation": ["Succeeded"]
+            },
+            "inputs": {
+                "method": "POST",
+                "uri": "https://graph.microsoft.com/v1.0/security/collaboration/analysedEmails/remediate",
+                "headers": {
+                    "Content-Type": "application/json"
+                },
+                "body": {
+                    "action": "softDelete",
+                    "description": "Phishing remediation - Incident @{triggerBody()?['object']?['properties']?['incidentNumber']}",
+                    "analysedEmails": "@body('Step_2_Parse_IOCs')?['Mailboxes']"
+                },
+                "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://graph.microsoft.com"
+                }
+            }
+        },
+        "Step_5_Check_URL_Clicks": {
+            "type": "Http",
+            "runAfter": {
+                "Step_4_Search_and_Purge_Mailboxes": ["Succeeded"]
+            },
+            "inputs": {
+                "method": "POST",
+                "uri": "https://api.security.microsoft.com/api/advancedhunting/run",
+                "headers": {
+                    "Content-Type": "application/json"
+                },
+                "body": {
+                    "Query": "UrlClickEvents | where Timestamp > ago(48h) | where Url in (@{body('Step_2_Parse_IOCs')?['URLs']}) | where ActionType == 'ClickAllowed' | project AccountUpn, Url, Timestamp, IPAddress"
+                },
+                "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://api.security.microsoft.com"
+                }
+            }
+        },
+        "Step_6_Reset_Clicked_Users": {
+            "type": "If",
+            "runAfter": {
+                "Step_5_Check_URL_Clicks": ["Succeeded"]
+            },
+            "expression": {
+                "greater": [
+                    "@length(body('Step_5_Check_URL_Clicks')?['Results'])",
+                    0
+                ]
+            },
+            "actions": {
+                "Foreach_Clicked_User": {
+                    "type": "Foreach",
+                    "foreach": "@body('Step_5_Check_URL_Clicks')?['Results']",
+                    "actions": {
+                        "Revoke_Sessions": {
+                            "type": "Http",
+                            "inputs": {
+                                "method": "POST",
+                                "uri": "https://graph.microsoft.com/v1.0/users/@{items('Foreach_Clicked_User')?['AccountUpn']}/revokeSignInSessions",
+                                "authentication": {
+                                    "type": "ManagedServiceIdentity",
+                                    "audience": "https://graph.microsoft.com"
+                                }
+                            }
+                        },
+                        "Force_Password_Reset": {
+                            "type": "Http",
+                            "runAfter": {
+                                "Revoke_Sessions": ["Succeeded"]
+                            },
+                            "inputs": {
+                                "method": "PATCH",
+                                "uri": "https://graph.microsoft.com/v1.0/users/@{items('Foreach_Clicked_User')?['AccountUpn']}",
+                                "headers": {
+                                    "Content-Type": "application/json"
+                                },
+                                "body": {
+                                    "passwordProfile": {
+                                        "forceChangePasswordNextSignIn": true
+                                    }
+                                },
+                                "authentication": {
+                                    "type": "ManagedServiceIdentity",
+                                    "audience": "https://graph.microsoft.com"
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "else": {
+                "actions": {
+                    "No_Clicks_Detected": {
+                        "type": "Compose",
+                        "inputs": "No users clicked the phishing URL - no credential reset needed"
+                    }
+                }
+            }
+        },
+        "Step_7_Update_Incident_and_Notify": {
+            "type": "Scope",
+            "runAfter": {
+                "Step_6_Reset_Clicked_Users": ["Succeeded"]
+            },
+            "actions": {
+                "Tag_Incident": {
+                    "type": "ApiConnection",
+                    "inputs": {
+                        "body": {
+                            "incidentArmId": "@triggerBody()?['object']?['id']",
+                            "tagsToAdd": {
+                                "TagsToAdd": [
+                                    "phishing-playbook-executed",
+                                    "emails-purged",
+                                    "urls-blocked"
+                                ]
+                            }
+                        },
+                        "host": {
+                            "connection": {
+                                "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                            }
+                        },
+                        "method": "put",
+                        "path": "/Incidents"
+                    }
+                },
+                "Notify_SOC": {
+                    "type": "Http",
+                    "runAfter": {
+                        "Tag_Incident": ["Succeeded"]
+                    },
+                    "inputs": {
+                        "method": "POST",
+                        "uri": "@parameters('TeamsWebhookUrl')",
+                        "headers": {
+                            "Content-Type": "application/json"
+                        },
+                        "body": {
+                            "type": "message",
+                            "attachments": [
+                                {
+                                    "contentType": "application/vnd.microsoft.card.adaptive",
+                                    "content": {
+                                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                                        "type": "AdaptiveCard",
+                                        "version": "1.4",
+                                        "body": [
+                                            {
+                                                "type": "TextBlock",
+                                                "text": "PHISHING RESPONSE COMPLETE",
+                                                "weight": "Bolder",
+                                                "size": "Large",
+                                                "color": "Good"
+                                            },
+                                            {
+                                                "type": "FactSet",
+                                                "facts": [
+                                                    {
+                                                        "title": "Incident",
+                                                        "value": "@{triggerBody()?['object']?['properties']?['incidentNumber']}"
+                                                    },
+                                                    {
+                                                        "title": "Actions",
+                                                        "value": "URLs blocked, emails purged, credentials reset (if clicked)"
+                                                    },
+                                                    {
+                                                        "title": "Timestamp",
+                                                        "value": "@{utcNow()}"
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

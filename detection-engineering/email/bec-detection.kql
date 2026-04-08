@@ -1,0 +1,147 @@
+// =============================================================================
+// Detection: Business Email Compromise (BEC)
+// MITRE ATT&CK: T1534 (Internal Spearphishing), T1114 (Email Collection)
+// Data Source: Microsoft Defender for Office 365, Entra ID
+// Table: EmailEvents, CloudAppEvents, AADSignInEventsBeta
+// Severity: High
+// =============================================================================
+
+// Description:
+// Detects indicators of Business Email Compromise including inbox rule
+// manipulation, executive impersonation, payment/wire fraud keywords,
+// and mailbox forwarding changes.
+
+// --- Query 1: Suspicious Inbox Rule Creation ---
+// Attackers create rules to hide responses and maintain access
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType in ("New-InboxRule", "Set-InboxRule", "UpdateInboxRules")
+| extend
+    RuleName = tostring(RawEventData.Parameters[0].Value),
+    RuleCondition = tostring(RawEventData.Parameters),
+    ModifiedBy = AccountDisplayName
+| where RuleCondition has_any (
+    "DeleteMessage", "MoveToFolder", "MarkAsRead",
+    "Junk", "Deleted Items", "RSS Feeds", "Archive"
+    )
+| where RuleCondition has_any (
+    "invoice", "payment", "wire", "bank", "urgent",
+    "security", "IT department", "helpdesk", "password"
+    )
+| project
+    Timestamp,
+    ModifiedBy,
+    RuleName,
+    RuleCondition,
+    IPAddress
+| sort by Timestamp desc
+
+// --- Query 2: Mailbox Forwarding Rule (Data Exfiltration) ---
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType in ("New-InboxRule", "Set-InboxRule", "Set-Mailbox")
+| extend Parameters = tostring(RawEventData.Parameters)
+| where Parameters has_any ("ForwardTo", "ForwardAsAttachmentTo", "RedirectTo", "DeliverToMailboxAndForward")
+| extend
+    ForwardTarget = extract(@"([\w.-]+@[\w.-]+)", 1, Parameters),
+    ModifiedBy = AccountDisplayName
+| project
+    Timestamp,
+    ModifiedBy,
+    ActionType,
+    ForwardTarget,
+    IPAddress
+| sort by Timestamp desc
+
+// --- Query 3: Payment/Wire Fraud Keywords in Outbound Email ---
+// Detects outbound emails with BEC-typical financial fraud language
+EmailEvents
+| where Timestamp > ago(24h)
+| where EmailDirection == "Outbound"
+| where Subject has_any (
+    "wire transfer", "bank details", "routing number",
+    "account change", "payment update", "new bank",
+    "updated invoice", "overdue payment", "urgent payment",
+    "change of bank", "ACH details"
+    )
+| project
+    Timestamp,
+    SenderFromAddress,
+    RecipientEmailAddress,
+    Subject,
+    AuthenticationDetails
+| sort by Timestamp desc
+
+// --- Query 4: Executive Impersonation (Display Name Spoofing) ---
+// TUNING: Replace with your actual executive names
+let executives = dynamic(["CEO Name", "CFO Name", "CTO Name", "COO Name"]);
+EmailEvents
+| where Timestamp > ago(24h)
+| where DeliveryAction == "Delivered"
+| where EmailDirection == "Inbound"
+| extend SenderDisplayName = tostring(SenderFromAddress)
+| extend SenderDomain = tolower(tostring(split(SenderFromAddress, "@")[1]))
+// TUNING: Replace with your actual domain
+| where SenderDomain != "contoso.com"
+| where SenderDisplayName has_any (executives)
+| project
+    Timestamp,
+    SenderFromAddress,
+    SenderDisplayName,
+    RecipientEmailAddress,
+    Subject,
+    AuthenticationDetails,
+    ThreatTypes
+| sort by Timestamp desc
+
+// --- Query 5: Compromised Account Sending Internal Phishing ---
+// Detect when an internal account starts sending suspicious emails to many internal users
+EmailEvents
+| where Timestamp > ago(24h)
+| where EmailDirection == "Intra-org"
+| where ThreatTypes has_any ("Phish", "Malware")
+    or DetectionMethods has_any ("Phish", "Malware")
+| summarize
+    RecipientCount = dcount(RecipientEmailAddress),
+    Recipients = make_set(RecipientEmailAddress, 20),
+    Subjects = make_set(Subject, 5)
+    by SenderFromAddress
+| where RecipientCount > 5
+| sort by RecipientCount desc
+
+// --- Query 6: Post-Compromise Mail Access Pattern ---
+// Detect abnormal mailbox access patterns after account compromise
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType == "MailItemsAccessed"
+| where isnotempty(IPAddress)
+| summarize
+    AccessCount = count(),
+    UniqueIPs = dcount(IPAddress),
+    IPs = make_set(IPAddress, 10),
+    AccessedMailboxes = dcount(AccountObjectId)
+    by AccountDisplayName, bin(Timestamp, 1h)
+| where AccessCount > 100 or UniqueIPs > 3  // Automated access or multi-IP
+| sort by AccessCount desc
+
+// =============================================================================
+// Entity Mapping (for Sentinel analytics rule):
+//   - Account: ModifiedBy / SenderFromAddress / AccountDisplayName
+//   - IP: IPAddress
+//
+// Recommended Frequency: Every 30 minutes (Queries 1-2), Every 1 hour (others)
+// Recommended Lookback: 24 hours
+//
+// Response Actions:
+//   Query 1/2: Remove the inbox rule, reset user credentials, revoke sessions
+//   Query 3: Contact sender to verify, hold outbound message if possible
+//   Query 4: Quarantine the email, notify the impersonated executive
+//   Query 5: Disable sender account, purge sent phishing emails
+//   Query 6: Disable account, revoke sessions, investigate data access
+//
+// TUNING:
+//   - Populate executive names list with actual org executives
+//   - Add legitimate forwarding targets to exclusion list
+//   - Customize payment keywords for your industry/region
+//   - Adjust AccessCount threshold based on normal mailbox usage patterns
+// =============================================================================

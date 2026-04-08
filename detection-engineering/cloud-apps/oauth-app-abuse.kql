@@ -1,0 +1,132 @@
+// =============================================================================
+// Detection: Malicious OAuth Application Consent
+// MITRE ATT&CK: T1098.003 - Additional Cloud Credentials
+// Data Source: Defender for Cloud Apps, Entra ID Audit Logs
+// Table: CloudAppEvents, AADSignInEventsBeta
+// Severity: High
+// =============================================================================
+
+// Description:
+// Detects suspicious OAuth application consent grants that could indicate
+// a consent phishing attack or unauthorized application access to organizational data.
+// Attackers use malicious OAuth apps to maintain persistent access to mailboxes,
+// files, and other resources without needing the user's password.
+
+// --- Query 1: High-Privilege OAuth Consent Grants ---
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType == "Consent to application."
+| extend
+    AppName = tostring(RawEventData.Target[0].ID),
+    ConsentedBy = AccountDisplayName,
+    Permissions = tostring(RawEventData.ModifiedProperties)
+| where Permissions has_any (
+    "Mail.Read", "Mail.ReadWrite", "Mail.Send",
+    "Files.ReadWrite.All", "Sites.ReadWrite.All",
+    "Directory.ReadWrite.All", "User.ReadWrite.All",
+    "full_access_as_app", "Exchange.ManageAsApp"
+    )
+| project
+    Timestamp,
+    AppName,
+    ConsentedBy,
+    Permissions,
+    IPAddress
+| sort by Timestamp desc
+
+// --- Query 2: Admin Consent Grants (Organization-Wide Access) ---
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType == "Consent to application."
+| where RawEventData has "AllPrincipals"  // Admin consent = applies to all users
+| extend
+    AppName = tostring(RawEventData.Target[0].ID),
+    ConsentedBy = AccountDisplayName
+| project
+    Timestamp,
+    AppName,
+    ConsentedBy,
+    ConsentType = "AdminConsent (Organization-Wide)",
+    IPAddress
+| sort by Timestamp desc
+
+// --- Query 3: OAuth App with Mail Access (Consent Phishing) ---
+// Specifically targets the most common consent phishing objective: email access
+CloudAppEvents
+| where Timestamp > ago(7d)
+| where ActionType == "Consent to application."
+| where RawEventData has_any ("Mail.Read", "Mail.ReadWrite", "Mail.Send", "IMAP.AccessAsUser.All")
+| extend
+    AppName = tostring(RawEventData.Target[0].ID),
+    ConsentedBy = AccountDisplayName,
+    ConsentedByUPN = AccountObjectId
+| project
+    Timestamp,
+    AppName,
+    ConsentedBy,
+    ConsentedByUPN,
+    IPAddress
+| sort by Timestamp desc
+
+// --- Query 4: Newly Registered App with Immediate High-Privilege Access ---
+// Detects apps registered and granted permissions in rapid succession
+let new_apps = CloudAppEvents
+    | where Timestamp > ago(24h)
+    | where ActionType == "Add application."
+    | extend AppName = tostring(RawEventData.Target[0].ID)
+    | project AppCreated = Timestamp, AppName, CreatedBy = AccountDisplayName;
+let consented_apps = CloudAppEvents
+    | where Timestamp > ago(24h)
+    | where ActionType == "Consent to application."
+    | extend AppName = tostring(RawEventData.Target[0].ID)
+    | project ConsentTime = Timestamp, AppName, ConsentedBy = AccountDisplayName;
+new_apps
+| join kind=inner consented_apps on AppName
+| extend MinutesToConsent = datetime_diff('minute', ConsentTime, AppCreated)
+| where MinutesToConsent < 60  // Consent within 1 hour of app creation
+| project
+    AppName,
+    CreatedBy,
+    AppCreated,
+    ConsentedBy,
+    ConsentTime,
+    MinutesToConsent
+| sort by MinutesToConsent asc
+
+// --- Query 5: OAuth App Accessing Data After Consent ---
+// Post-consent monitoring: detect if a consented app is actually accessing data
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType in ("MailItemsAccessed", "FileAccessed", "FileDownloaded")
+| where Application !in ("Microsoft Office", "Microsoft Teams", "SharePoint Online", "Outlook")
+| summarize
+    AccessCount = count(),
+    ResourceTypes = make_set(ActionType, 5),
+    FirstAccess = min(Timestamp),
+    LastAccess = max(Timestamp)
+    by Application, AccountDisplayName
+| where AccessCount > 50  // High-volume automated access
+| sort by AccessCount desc
+
+// =============================================================================
+// Entity Mapping (for Sentinel analytics rule):
+//   - Account: ConsentedBy / AccountDisplayName
+//   - IP: IPAddress
+//   - Application: AppName
+//
+// Recommended Frequency: Every 1 hour (Queries 1-4), Every 4 hours (Query 5)
+// Recommended Lookback: 24 hours
+//
+// Response Actions:
+//   1. Review the app registration and its publisher
+//   2. Check if the app is known/sanctioned in the organization
+//   3. If suspicious, revoke the app's consent in Entra ID > Enterprise Apps
+//   4. Revoke refresh tokens for the consenting user
+//   5. Review mailbox rules and file access for the affected account
+//   6. If admin consent was granted, assess organization-wide exposure
+//
+// TUNING:
+//   - Maintain an allowlist of sanctioned third-party apps
+//   - Exclude Microsoft first-party application IDs
+//   - Configure admin consent workflow to prevent user self-service consent
+// =============================================================================

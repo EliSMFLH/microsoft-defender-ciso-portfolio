@@ -1,0 +1,242 @@
+{
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "metadata": {
+        "title": "Auto-Isolate Endpoint on Critical Alert",
+        "description": "Automatically isolates an endpoint via MDE when a critical severity alert is triggered in Sentinel. Notifies SOC via Teams and creates a ServiceNow incident.",
+        "prerequisites": [
+            "Managed identity with Machine.Isolate permission on MDE API",
+            "Teams channel webhook or connector for SOC notifications",
+            "ServiceNow API connection (optional)"
+        ],
+        "triggerType": "Microsoft Sentinel Alert",
+        "mitreTechniques": ["T1486", "T1003", "T1059"],
+        "version": "1.0.0",
+        "author": "Security Operations"
+    },
+    "parameters": {
+        "SentinelWorkspaceId": {
+            "type": "String",
+            "metadata": {
+                "description": "Log Analytics workspace ID for Sentinel"
+            }
+        },
+        "TeamsWebhookUrl": {
+            "type": "SecureString",
+            "metadata": {
+                "description": "Teams channel incoming webhook URL"
+            }
+        },
+        "IsolationComment": {
+            "type": "String",
+            "defaultValue": "Auto-isolated by SOAR playbook due to critical security alert"
+        }
+    },
+    "triggers": {
+        "When_a_Sentinel_alert_is_triggered": {
+            "type": "ApiConnectionWebhook",
+            "inputs": {
+                "body": {
+                    "callback_url": "@{listCallbackUrl()}"
+                },
+                "host": {
+                    "connection": {
+                        "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                    }
+                },
+                "path": "/subscribe"
+            }
+        }
+    },
+    "actions": {
+        "Parse_Alert_Entities": {
+            "type": "ParseJson",
+            "runAfter": {},
+            "inputs": {
+                "content": "@triggerBody()?['object']?['properties']?['relatedEntities']",
+                "schema": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "properties": {
+                                "type": "object",
+                                "properties": {
+                                    "hostName": { "type": "string" },
+                                    "azureID": { "type": "string" },
+                                    "mdatp_device_id": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "Filter_Host_Entities": {
+            "type": "Query",
+            "runAfter": {
+                "Parse_Alert_Entities": ["Succeeded"]
+            },
+            "inputs": {
+                "from": "@body('Parse_Alert_Entities')",
+                "where": "@equals(item()?['kind'], 'Host')"
+            }
+        },
+        "Check_Alert_Severity": {
+            "type": "If",
+            "runAfter": {
+                "Filter_Host_Entities": ["Succeeded"]
+            },
+            "expression": {
+                "or": [
+                    {
+                        "equals": [
+                            "@triggerBody()?['object']?['properties']?['severity']",
+                            "High"
+                        ]
+                    },
+                    {
+                        "equals": [
+                            "@triggerBody()?['object']?['properties']?['severity']",
+                            "Critical"
+                        ]
+                    }
+                ]
+            },
+            "actions": {
+                "For_Each_Host": {
+                    "type": "Foreach",
+                    "foreach": "@body('Filter_Host_Entities')",
+                    "actions": {
+                        "Isolate_Device_via_MDE": {
+                            "type": "Http",
+                            "inputs": {
+                                "method": "POST",
+                                "uri": "https://api.securitycenter.microsoft.com/api/machines/@{items('For_Each_Host')?['properties']?['mdatp_device_id']}/isolate",
+                                "headers": {
+                                    "Content-Type": "application/json"
+                                },
+                                "body": {
+                                    "Comment": "@parameters('IsolationComment')",
+                                    "IsolationType": "Full"
+                                },
+                                "authentication": {
+                                    "type": "ManagedServiceIdentity",
+                                    "audience": "https://api.securitycenter.microsoft.com"
+                                }
+                            }
+                        },
+                        "Log_Isolation_Action": {
+                            "type": "Compose",
+                            "runAfter": {
+                                "Isolate_Device_via_MDE": ["Succeeded"]
+                            },
+                            "inputs": {
+                                "action": "DeviceIsolated",
+                                "deviceId": "@items('For_Each_Host')?['properties']?['mdatp_device_id']",
+                                "hostName": "@items('For_Each_Host')?['properties']?['hostName']",
+                                "alertId": "@triggerBody()?['object']?['properties']?['alertDisplayName']",
+                                "timestamp": "@utcNow()"
+                            }
+                        }
+                    }
+                },
+                "Notify_SOC_via_Teams": {
+                    "type": "Http",
+                    "runAfter": {
+                        "For_Each_Host": ["Succeeded"]
+                    },
+                    "inputs": {
+                        "method": "POST",
+                        "uri": "@parameters('TeamsWebhookUrl')",
+                        "headers": {
+                            "Content-Type": "application/json"
+                        },
+                        "body": {
+                            "type": "message",
+                            "attachments": [
+                                {
+                                    "contentType": "application/vnd.microsoft.card.adaptive",
+                                    "content": {
+                                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                                        "type": "AdaptiveCard",
+                                        "version": "1.4",
+                                        "body": [
+                                            {
+                                                "type": "TextBlock",
+                                                "text": "ENDPOINT AUTO-ISOLATED",
+                                                "weight": "Bolder",
+                                                "size": "Large",
+                                                "color": "Attention"
+                                            },
+                                            {
+                                                "type": "FactSet",
+                                                "facts": [
+                                                    {
+                                                        "title": "Alert",
+                                                        "value": "@{triggerBody()?['object']?['properties']?['alertDisplayName']}"
+                                                    },
+                                                    {
+                                                        "title": "Severity",
+                                                        "value": "@{triggerBody()?['object']?['properties']?['severity']}"
+                                                    },
+                                                    {
+                                                        "title": "Action Taken",
+                                                        "value": "Full device isolation via MDE"
+                                                    },
+                                                    {
+                                                        "title": "Timestamp",
+                                                        "value": "@{utcNow()}"
+                                                    }
+                                                ]
+                                            },
+                                            {
+                                                "type": "TextBlock",
+                                                "text": "Investigate immediately in Microsoft 365 Defender portal.",
+                                                "wrap": true
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+                "Update_Sentinel_Incident": {
+                    "type": "ApiConnection",
+                    "runAfter": {
+                        "Notify_SOC_via_Teams": ["Succeeded"]
+                    },
+                    "inputs": {
+                        "body": {
+                            "incidentArmId": "@triggerBody()?['object']?['id']",
+                            "tagsToAdd": {
+                                "TagsToAdd": ["auto-isolated", "playbook-executed"]
+                            }
+                        },
+                        "host": {
+                            "connection": {
+                                "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                            }
+                        },
+                        "method": "put",
+                        "path": "/Incidents"
+                    }
+                }
+            },
+            "else": {
+                "actions": {
+                    "Log_Skipped_Non_Critical": {
+                        "type": "Compose",
+                        "inputs": {
+                            "message": "Alert severity below threshold - isolation not triggered",
+                            "severity": "@triggerBody()?['object']?['properties']?['severity']",
+                            "alertName": "@triggerBody()?['object']?['properties']?['alertDisplayName']"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

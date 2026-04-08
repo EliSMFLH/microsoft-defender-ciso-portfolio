@@ -1,0 +1,116 @@
+// =============================================================================
+// Detection: Lateral Movement via Remote Services
+// MITRE ATT&CK: T1021 - Remote Services (RDP, SMB, WinRM, PsExec)
+// Data Source: Microsoft Defender for Endpoint
+// Table: DeviceNetworkEvents, DeviceLogonEvents, DeviceProcessEvents
+// Severity: Medium-High
+// =============================================================================
+
+// --- Query 1: Anomalous RDP Connections (First-Time Source) ---
+// Identifies RDP connections from devices that have never previously connected
+let known_rdp_sources = DeviceNetworkEvents
+    | where Timestamp between (ago(30d) .. ago(1d))
+    | where RemotePort == 3389 and ActionType == "InboundConnectionAccepted"
+    | distinct DeviceName, RemoteIP;
+DeviceNetworkEvents
+| where Timestamp > ago(24h)
+| where RemotePort == 3389 and ActionType == "InboundConnectionAccepted"
+| join kind=leftanti known_rdp_sources on DeviceName, RemoteIP
+| project
+    Timestamp,
+    DeviceName,
+    RemoteIP,
+    RemotePort,
+    InitiatingProcessFileName,
+    InitiatingProcessAccountName
+| sort by Timestamp desc
+
+// --- Query 2: PsExec / Remote Service Installation ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where FileName in~ ("psexec.exe", "psexec64.exe", "paexec.exe")
+    or (FileName =~ "cmd.exe" and ProcessCommandLine has "\\\\")
+    or ProcessCommandLine has_all ("sc", "\\\\", "create")
+    or ProcessCommandLine has_all ("sc", "\\\\", "start")
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    FileName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 3: WinRM / PowerShell Remoting ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where (FileName =~ "wsmprovhost.exe") // WinRM host process
+    or (FileName =~ "powershell.exe" and ProcessCommandLine has_any (
+        "Enter-PSSession", "Invoke-Command", "New-PSSession",
+        "-ComputerName", "Enable-PSRemoting"
+        ))
+// TUNING: Exclude known admin workstations / jump servers
+// | where DeviceName !in~ ("YOURJUMPSERVER01", "YOURJUMPSERVER02")
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    FileName,
+    ProcessCommandLine,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 4: SMB Lateral Movement (Named Pipe / Admin Share Access) ---
+DeviceNetworkEvents
+| where Timestamp > ago(24h)
+| where RemotePort == 445
+| where ActionType == "ConnectionSuccess"
+| where RemoteUrl has_any ("ADMIN$", "C$", "IPC$")
+    or InitiatingProcessFileName in~ ("net.exe", "net1.exe")
+| project
+    Timestamp,
+    DeviceName,
+    RemoteIP,
+    RemoteUrl,
+    InitiatingProcessFileName,
+    InitiatingProcessAccountName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 5: Lateral Movement Velocity (Multiple Hosts in Short Window) ---
+// Detects a single account authenticating to many devices rapidly
+DeviceLogonEvents
+| where Timestamp > ago(1h)
+| where LogonType in ("RemoteInteractive", "Network", "NewCredentials")
+| where ActionType == "LogonSuccess"
+| where IsLocalAdmin == false  // Focus on non-admin lateral movement
+| summarize
+    TargetDeviceCount = dcount(DeviceName),
+    TargetDevices = make_set(DeviceName, 20),
+    LogonCount = count()
+    by AccountName, bin(Timestamp, 15m)
+| where TargetDeviceCount > 5  // Single account hitting 5+ unique devices in 15 min
+| sort by TargetDeviceCount desc
+
+// =============================================================================
+// Entity Mapping (for Sentinel analytics rule):
+//   - Account: AccountName / InitiatingProcessAccountName
+//   - Host: DeviceName
+//   - IP: RemoteIP
+//
+// Recommended Frequency: Every 1 hour (Queries 1-4), Every 15 min (Query 5)
+// Recommended Lookback: 1 hour
+//
+// Response Actions:
+//   1. Investigate the source account for compromise indicators
+//   2. Check if the source device has other alerts
+//   3. Verify whether the activity is authorized (admin tools, jump servers)
+//   4. If suspicious, disable the account and isolate source device
+//   5. Review target devices for persistence mechanisms
+//
+// TUNING:
+//   - Exclude IT admin accounts with documented jump server workflows
+//   - Exclude SCCM/Intune/WSUS servers for legitimate remote management
+//   - Adjust TargetDeviceCount threshold based on environment size
+// =============================================================================

@@ -1,0 +1,132 @@
+// =============================================================================
+// Detection: Ransomware Behavior Indicators
+// MITRE ATT&CK: T1486 - Data Encrypted for Impact
+// Data Source: Microsoft Defender for Endpoint
+// Table: DeviceFileEvents, DeviceProcessEvents
+// Severity: Critical
+// =============================================================================
+
+// Description:
+// Detects ransomware-like behavior patterns including mass file encryption,
+// ransom note creation, shadow copy deletion, and known ransomware extensions.
+// Uses multiple signals to reduce false positives while catching novel variants.
+
+// --- Query 1: High Volume File Renames (Encryption Indicator) ---
+// Ransomware typically renames thousands of files with new extensions
+DeviceFileEvents
+| where Timestamp > ago(1h)
+| where ActionType == "FileRenamed"
+| where FileName endswith_cs ".encrypted" or FileName endswith_cs ".locked"
+    or FileName endswith_cs ".crypto" or FileName endswith_cs ".crypt"
+    or FileName endswith_cs ".enc" or FileName endswith_cs ".pay"
+    or FileName endswith_cs ".ransom" or FileName endswith_cs ".ryk"
+    or FileName endswith_cs ".dharma" or FileName endswith_cs ".lockbit"
+    or FileName endswith_cs ".blackcat" or FileName endswith_cs ".royal"
+| summarize
+    RenameCount = count(),
+    SampleFiles = make_set(FileName, 10),
+    AffectedFolders = dcount(FolderPath)
+    by DeviceName, InitiatingProcessFileName, InitiatingProcessAccountName
+| where RenameCount > 50
+| sort by RenameCount desc
+
+// --- Query 2: Mass File Modification (Generic Encryption Pattern) ---
+// Catches ransomware that doesn't change extensions but modifies file content
+DeviceFileEvents
+| where Timestamp > ago(1h)
+| where ActionType == "FileModified"
+| where FolderPath has_any ("Documents", "Desktop", "Downloads", "Pictures",
+    "\\Users\\", "\\Shares\\", "\\DFS\\")
+| summarize
+    ModCount = count(),
+    UniqueExtensions = dcount(FileName),
+    UniqueFolders = dcount(FolderPath)
+    by DeviceName, InitiatingProcessFileName, InitiatingProcessAccountName, bin(Timestamp, 5m)
+| where ModCount > 200 and UniqueFolders > 5
+| sort by ModCount desc
+
+// --- Query 3: Shadow Copy Deletion ---
+// Nearly all ransomware deletes shadow copies to prevent recovery
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where FileName in~ ("vssadmin.exe", "wmic.exe", "wbadmin.exe", "bcdedit.exe", "powershell.exe")
+| where ProcessCommandLine has_any (
+    "delete shadows",
+    "shadowcopy delete",
+    "resize shadowstorage",
+    "recoveryenabled no",
+    "bootstatuspolicy ignoreallfailures",
+    "delete catalog -quiet",
+    "delete systemstatebackup"
+    )
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    FileName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 4: Ransom Note File Creation ---
+DeviceFileEvents
+| where Timestamp > ago(24h)
+| where ActionType == "FileCreated"
+| where FileName matches regex @"(?i)(readme|decrypt|restore|recover|how.?to|ransom|warning|!!!)"
+    and FileName endswith_cs ".txt" or FileName endswith_cs ".html" or FileName endswith_cs ".hta"
+| summarize
+    NoteCount = count(),
+    NoteNames = make_set(FileName, 10),
+    FolderCount = dcount(FolderPath)
+    by DeviceName, InitiatingProcessFileName, InitiatingProcessAccountName
+| where NoteCount > 3  // Ransom notes dropped in multiple directories
+| sort by NoteCount desc
+
+// --- Query 5: Combined Ransomware Signal Score ---
+// Correlates multiple indicators on the same device for high-confidence detection
+let file_renames = DeviceFileEvents
+    | where Timestamp > ago(1h)
+    | where ActionType == "FileRenamed"
+    | summarize RenameCount = count() by DeviceName
+    | where RenameCount > 100
+    | extend Signal = "MassRename";
+let shadow_delete = DeviceProcessEvents
+    | where Timestamp > ago(1h)
+    | where ProcessCommandLine has_any ("delete shadows", "shadowcopy delete")
+    | distinct DeviceName
+    | extend Signal = "ShadowDelete";
+let ransom_notes = DeviceFileEvents
+    | where Timestamp > ago(1h)
+    | where ActionType == "FileCreated"
+    | where FileName matches regex @"(?i)(readme|decrypt|restore|how.?to|ransom)"
+    | summarize NoteCount = count() by DeviceName
+    | where NoteCount > 2
+    | extend Signal = "RansomNote";
+union file_renames, shadow_delete, ransom_notes
+| summarize Signals = make_set(Signal), SignalCount = dcount(Signal) by DeviceName
+| where SignalCount >= 2  // Two or more correlated signals = high confidence
+| sort by SignalCount desc
+
+// =============================================================================
+// Entity Mapping (for Sentinel analytics rule):
+//   - Host: DeviceName
+//   - Account: InitiatingProcessAccountName / AccountName
+//   - Process: InitiatingProcessFileName
+//
+// Recommended Frequency: Every 15 minutes (Query 5 - combined signal)
+// Recommended Lookback: 1 hour
+//
+// Response Actions:
+//   1. IMMEDIATELY isolate the device via MDE
+//   2. Disable the user account via Entra ID
+//   3. Identify network shares accessed by the device in the past hour
+//   4. Check for lateral movement to other devices
+//   5. Engage incident response team
+//   6. Preserve evidence (do not reboot)
+//
+// TUNING:
+//   - Exclude backup software that legitimately creates many file operations
+//   - Exclude legitimate encryption tools (e.g., 7-Zip, WinZip during normal use)
+//   - Adjust RenameCount/ModCount thresholds based on environment baseline
+// =============================================================================
