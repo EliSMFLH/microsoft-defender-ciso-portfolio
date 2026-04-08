@@ -25,6 +25,9 @@ This detection library follows a threat-informed approach, aligning custom detec
 | **Persistence** | T1098.003 - Additional Cloud Credentials | Malicious OAuth consent | [cloud-apps/oauth-app-abuse.kql](cloud-apps/oauth-app-abuse.kql) |
 | **Initial Access** | T1566 - Phishing | Advanced phishing indicators | [email/phishing-detection.kql](email/phishing-detection.kql) |
 | **Initial Access** | T1534 - Internal Spearphishing | BEC patterns | [email/bec-detection.kql](email/bec-detection.kql) |
+| **Persistence** | T1053.005 - Scheduled Task | Suspicious scheduled tasks, registry run keys, WMI | [persistence/scheduled-task-persistence.kql](persistence/scheduled-task-persistence.kql) |
+| **Defense Evasion** | T1562 - Impair Defenses | Defender tampering, log clearing, AMSI bypass | [defense-evasion/defense-evasion-techniques.kql](defense-evasion/defense-evasion-techniques.kql) |
+| **Exfiltration** | T1567 - Exfil Over Web Service | Cloud storage uploads, email exfil, USB copy | [exfiltration/data-exfiltration-detection.kql](exfiltration/data-exfiltration-detection.kql) |
 
 ## Query Execution
 

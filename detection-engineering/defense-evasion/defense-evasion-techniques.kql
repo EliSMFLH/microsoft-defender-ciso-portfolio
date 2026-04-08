@@ -1,0 +1,159 @@
+// =============================================================================
+// Detection: Defense Evasion Techniques
+// MITRE ATT&CK: T1562 (Impair Defenses), T1070 (Indicator Removal),
+//               T1027 (Obfuscated Files), T1140 (Deobfuscate/Decode)
+// Data Source: Microsoft Defender for Endpoint
+// Table: DeviceProcessEvents, DeviceRegistryEvents, DeviceEvents
+// Severity: High
+// =============================================================================
+
+// --- Query 1: Attempt to Disable Defender ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where ProcessCommandLine has_any (
+    "Set-MpPreference -DisableRealtimeMonitoring",
+    "Set-MpPreference -DisableBehaviorMonitoring",
+    "Set-MpPreference -DisableBlockAtFirstSeen",
+    "Set-MpPreference -DisableIOAVProtection",
+    "Set-MpPreference -DisableScriptScanning",
+    "Set-MpPreference -ExclusionPath",
+    "Set-MpPreference -ExclusionProcess",
+    "Set-MpPreference -ExclusionExtension",
+    "sc stop WinDefend",
+    "sc config WinDefend start= disabled",
+    "net stop WinDefend",
+    "DisableAntiSpyware"
+    )
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 2: Security Event Log Clearing ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where (FileName =~ "wevtutil.exe" and ProcessCommandLine has_any ("cl", "clear-log"))
+    or (FileName =~ "powershell.exe" and ProcessCommandLine has "Clear-EventLog")
+    or (ProcessCommandLine has "auditpol" and ProcessCommandLine has "/clear")
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    FileName,
+    ProcessCommandLine,
+    InitiatingProcessFileName
+| sort by Timestamp desc
+
+// --- Query 3: Timestomping / File Attribute Manipulation ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where ProcessCommandLine has_any (
+    "attrib +h +s",             // Hide and set system attribute
+    "timestomp",                // Metasploit timestomp
+    "[IO.File]::SetCreationTime", // PowerShell timestamp manipulation
+    "[IO.File]::SetLastWriteTime",
+    "touch -t",                 // Unix-style timestamp modification
+    "forfiles /p"               // Batch file timestamp operations
+    )
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    ProcessCommandLine,
+    InitiatingProcessFileName
+| sort by Timestamp desc
+
+// --- Query 4: Encoded PowerShell Commands ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where FileName =~ "powershell.exe" or FileName =~ "pwsh.exe"
+| where ProcessCommandLine has_any (
+    "-encodedcommand", "-enc ", "-e ",
+    "-EncodedCommand", "FromBase64String",
+    "[Convert]::FromBase64String",
+    "IEX", "Invoke-Expression"
+    )
+| where ProcessCommandLine !has "Microsoft.PowerShell" // Exclude some legitimate usage
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 5: AMSI Bypass Attempts ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where ProcessCommandLine has_any (
+    "AmsiUtils",
+    "amsiInitFailed",
+    "AmsiScanBuffer",
+    "amsi.dll",
+    "SetField.*NonPublic.*amsiContext",
+    "Reflection.Assembly.*AmsiUtils"
+    )
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    ProcessCommandLine,
+    InitiatingProcessFileName
+| sort by Timestamp desc
+
+// --- Query 6: Process Injection Indicators ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where ProcessCommandLine has_any (
+    "VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread",
+    "NtCreateThreadEx", "QueueUserAPC", "SetThreadContext",
+    "Invoke-ReflectivePEInjection", "Inject-Shellcode"
+    )
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 7: Defender Exclusion Additions ---
+DeviceRegistryEvents
+| where Timestamp > ago(24h)
+| where ActionType == "RegistryValueSet"
+| where RegistryKey has "Windows Defender\\Exclusions"
+| project
+    Timestamp,
+    DeviceName,
+    InitiatingProcessAccountName,
+    RegistryKey,
+    RegistryValueName,
+    RegistryValueData,
+    InitiatingProcessFileName
+| sort by Timestamp desc
+
+// =============================================================================
+// Entity Mapping:
+//   - Host: DeviceName
+//   - Account: AccountName
+//   - Process: FileName / InitiatingProcessFileName
+//
+// Recommended Frequency: Every 30 minutes (Queries 1, 5), Every 1 hour (others)
+// Recommended Lookback: 24 hours
+//
+// Response Actions:
+//   Query 1/7: Verify tamper protection is enabled, investigate for active threat
+//   Query 2: Treat as high-priority — log clearing during an incident is critical
+//   Query 4/5: Investigate the encoded/bypassed command content
+//   Query 6: Isolate device, full forensic investigation
+//
+// TUNING:
+//   - Exclude authorized penetration testing tools (time-boxed)
+//   - Exclude legitimate IT admin exclusion management
+// =============================================================================

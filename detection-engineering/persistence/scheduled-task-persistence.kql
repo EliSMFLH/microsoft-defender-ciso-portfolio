@@ -1,0 +1,126 @@
+// =============================================================================
+// Detection: Persistence via Scheduled Tasks and Services
+// MITRE ATT&CK: T1053.005 (Scheduled Task), T1543.003 (Windows Service)
+// Data Source: Microsoft Defender for Endpoint
+// Table: DeviceProcessEvents, DeviceRegistryEvents
+// Severity: Medium-High
+// =============================================================================
+
+// --- Query 1: Suspicious Scheduled Task Creation ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where FileName =~ "schtasks.exe"
+| where ProcessCommandLine has "/create"
+| where ProcessCommandLine has_any (
+    "powershell", "cmd.exe", "wscript", "cscript", "mshta",
+    "rundll32", "regsvr32", "certutil", "bitsadmin",
+    "\\AppData\\", "\\Temp\\", "\\ProgramData\\",
+    "http://", "https://", "-encodedcommand", "-enc "
+    )
+// TUNING: Exclude known IT management tools
+// | where InitiatingProcessFileName !in~ ("sccm_agent.exe", "intune_agent.exe")
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 2: Scheduled Task Created by Unusual Parent Process ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where FileName =~ "schtasks.exe"
+| where ProcessCommandLine has "/create"
+| where InitiatingProcessFileName in~ (
+    "powershell.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "excel.exe", "winword.exe",
+    "outlook.exe"
+    )
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    FileName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 3: New Windows Service Installation ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where FileName =~ "sc.exe"
+| where ProcessCommandLine has "create" and ProcessCommandLine has "binpath"
+| where ProcessCommandLine has_any (
+    "powershell", "cmd", "\\Temp\\", "\\AppData\\",
+    "\\ProgramData\\", "http", ".ps1", ".bat", ".vbs"
+    )
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    ProcessCommandLine,
+    InitiatingProcessFileName
+| sort by Timestamp desc
+
+// --- Query 4: Registry Run Key Persistence ---
+DeviceRegistryEvents
+| where Timestamp > ago(24h)
+| where ActionType in ("RegistryValueSet", "RegistryKeyCreated")
+| where RegistryKey has_any (
+    "\\CurrentVersion\\Run",
+    "\\CurrentVersion\\RunOnce",
+    "\\CurrentVersion\\RunServices",
+    "\\Explorer\\Shell Folders",
+    "\\Explorer\\User Shell Folders"
+    )
+| where RegistryValueData has_any (
+    "powershell", "cmd", "wscript", "cscript", "mshta",
+    "rundll32", "\\AppData\\", "\\Temp\\", "http"
+    )
+| project
+    Timestamp,
+    DeviceName,
+    InitiatingProcessAccountName,
+    RegistryKey,
+    RegistryValueName,
+    RegistryValueData,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// --- Query 5: WMI Event Subscription Persistence ---
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where FileName in~ ("wmic.exe", "powershell.exe")
+| where ProcessCommandLine has_any (
+    "__EventFilter", "__EventConsumer", "__FilterToConsumerBinding",
+    "CommandLineEventConsumer", "ActiveScriptEventConsumer",
+    "Register-WmiEvent", "Set-WmiInstance"
+    )
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    ProcessCommandLine,
+    InitiatingProcessFileName
+| sort by Timestamp desc
+
+// =============================================================================
+// Entity Mapping:
+//   - Host: DeviceName
+//   - Account: AccountName
+//   - Process: InitiatingProcessFileName
+//   - RegistryKey: RegistryKey (Query 4)
+//
+// Recommended Frequency: Every 1 hour
+// Recommended Lookback: 24 hours
+//
+// Response Actions:
+//   1. Investigate the device for other compromise indicators
+//   2. Remove the persistence mechanism
+//   3. Identify the initial access vector
+//   4. Check other devices for the same persistence pattern
+// =============================================================================

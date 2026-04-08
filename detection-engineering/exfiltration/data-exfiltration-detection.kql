@@ -1,0 +1,132 @@
+// =============================================================================
+// Detection: Data Exfiltration Indicators
+// MITRE ATT&CK: T1567 (Exfil Over Web Service), T1048 (Exfil Over Alt Protocol),
+//               T1041 (Exfil Over C2), T1052 (Exfil Over Physical Medium)
+// Data Source: MDE, MDO, Defender for Cloud Apps
+// Table: DeviceNetworkEvents, DeviceFileEvents, CloudAppEvents, EmailEvents
+// Severity: Medium-High
+// =============================================================================
+
+// --- Query 1: Archiving Before Exfiltration ---
+// Attackers often compress/archive data before exfiltrating
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where FileName in~ ("7z.exe", "7za.exe", "rar.exe", "winrar.exe", "zip.exe", "tar.exe")
+    or (FileName =~ "powershell.exe" and ProcessCommandLine has "Compress-Archive")
+| where ProcessCommandLine has_any (
+    "\\Documents", "\\Desktop", "\\Shares", "\\Finance",
+    "\\HR", "\\Legal", "\\Executive", "\\Confidential",
+    ".pst", ".ost", ".mdb", ".accdb", ".sql", ".bak"
+    )
+| project
+    Timestamp,
+    DeviceName,
+    AccountName,
+    FileName,
+    ProcessCommandLine,
+    InitiatingProcessFileName
+| sort by Timestamp desc
+
+// --- Query 2: Large File Uploads to Cloud Storage ---
+DeviceNetworkEvents
+| where Timestamp > ago(24h)
+| where RemoteUrl has_any (
+    "dropbox.com", "drive.google.com", "mega.nz",
+    "wetransfer.com", "sendspace.com", "file.io",
+    "transfer.sh", "anonfiles.com", "mediafire.com",
+    "onedrive.live.com", "icloud.com"
+    )
+| where SentBytes > 10485760  // > 10 MB per connection
+| summarize
+    TotalBytesSent = sum(SentBytes),
+    Connections = count(),
+    Destinations = make_set(RemoteUrl, 10)
+    by DeviceName, InitiatingProcessFileName, InitiatingProcessAccountName
+| extend TotalMBSent = round(TotalBytesSent / 1048576.0, 1)
+| where TotalMBSent > 50
+| sort by TotalMBSent desc
+
+// --- Query 3: Anomalous Outbound Data Volume (Baseline Deviation) ---
+let baseline = DeviceNetworkEvents
+    | where Timestamp between (ago(30d) .. ago(1d))
+    | where RemoteIPType == "Public"
+    | summarize AvgDailyBytes = avg(SentBytes) by DeviceName;
+DeviceNetworkEvents
+| where Timestamp > ago(24h)
+| where RemoteIPType == "Public"
+| summarize TodayBytes = sum(SentBytes) by DeviceName
+| join kind=inner baseline on DeviceName
+| extend DeviationFactor = round(TodayBytes / AvgDailyBytes, 1)
+| where DeviationFactor > 5  // 5x normal daily volume
+| extend TodayMB = round(TodayBytes / 1048576.0, 1)
+| project DeviceName, TodayMB, DeviationFactor
+| sort by DeviationFactor desc
+
+// --- Query 4: Sensitive File Access Spike ---
+CloudAppEvents
+| where Timestamp > ago(24h)
+| where ActionType in ("FileDownloaded", "FileAccessed", "FileCopied")
+| where Application in ("Microsoft SharePoint Online", "Microsoft OneDrive for Business")
+| summarize
+    FileCount = count(),
+    UniqueFiles = dcount(ObjectName),
+    SampleFiles = make_set(ObjectName, 10)
+    by AccountDisplayName, IPAddress, bin(Timestamp, 1h)
+| where FileCount > 200 or UniqueFiles > 50
+| sort by FileCount desc
+
+// --- Query 5: Exfiltration via Email (Large/Many Attachments) ---
+EmailAttachmentInfo
+| where Timestamp > ago(24h)
+| join kind=inner (
+    EmailEvents
+    | where Timestamp > ago(24h)
+    | where EmailDirection == "Outbound"
+    ) on NetworkMessageId
+| extend RecipientDomain = tostring(split(RecipientEmailAddress, "@")[1])
+// TUNING: Add your internal domains
+| where RecipientDomain !in ("contoso.com", "fabrikam.com")
+| summarize
+    AttachmentCount = count(),
+    TotalSize = sum(FileSize),
+    UniqueRecipients = dcount(RecipientEmailAddress),
+    FileTypes = make_set(FileType, 10)
+    by SenderFromAddress
+| extend TotalMB = round(TotalSize / 1048576.0, 1)
+| where TotalMB > 50 or AttachmentCount > 20
+| sort by TotalMB desc
+
+// --- Query 6: USB File Copy Activity ---
+DeviceEvents
+| where Timestamp > ago(24h)
+| where ActionType == "RemovableStorageMounted"
+    or (ActionType == "FileCreated" and FolderPath matches regex @"^[D-Z]:\\")
+| summarize
+    EventCount = count(),
+    Actions = make_set(ActionType, 5)
+    by DeviceName, InitiatingProcessAccountName, bin(Timestamp, 1h)
+| where EventCount > 50
+| sort by EventCount desc
+
+// =============================================================================
+// Entity Mapping:
+//   - Account: AccountName / SenderFromAddress / AccountDisplayName
+//   - Host: DeviceName
+//   - IP: IPAddress
+//   - URL: RemoteUrl
+//
+// Recommended Frequency: Every 1 hour
+// Recommended Lookback: 24 hours
+//
+// Response Actions:
+//   1. Identify what data was accessed/transferred
+//   2. Check data classification (sensitivity labels)
+//   3. Correlate with insider threat indicators (HR data)
+//   4. If confirmed exfiltration: isolate device, disable account
+//   5. Engage legal/HR for insider threat cases
+//
+// TUNING:
+//   - Adjust volume thresholds based on organizational baseline
+//   - Add approved cloud storage services to exclusion
+//   - Coordinate with DLP team for policy alignment
+// =============================================================================
